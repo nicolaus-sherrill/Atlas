@@ -1,0 +1,48 @@
+# Free checks on every pull request and every push to master. No model calls, no deploy, no secrets:
+# the AI eval (`ai-eval`) and `wrangler pages deploy` stay out and run by hand.
+#
+# The build runs without the Satoshi font files, which are licensed and stay out of the repository
+# (README, Fonts). Vite warns that /fonts/*.woff2 didn't resolve and the build still passes, so this
+# checks the code builds, not that the fonts ship. The deploy script checks the fonts exist.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # pnpm 10: the lockfile is v9 format and pnpm-workspace.yaml uses minimumReleaseAge (10.16+).
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Type roles
+        working-directory: artifacts/atlas
+        run: node scripts/check-type.mjs
+      - name: Migrations (in-memory Postgres)
+        run: pnpm --filter @workspace/scripts run test-db
+      - name: Build
+        run: pnpm run build
+        env:
+          # mockup-sandbox's vite config throws without these; Atlas's has defaults.
+          PORT: "5173"
+          BASE_PATH: /
