@@ -23,20 +23,25 @@ const SUPABASE = ["--yes", "supabase@3.1.0"];
 const root = path.resolve(import.meta.dirname, "../..");
 const work = path.join(root, ".dev-sync");
 
-const env = Object.fromEntries(
-  readFileSync(path.join(root, "artifacts/atlas/.env"), "utf8")
-    .split("\n")
-    .filter((l) => l.includes("=") && !l.trim().startsWith("#"))
-    .map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
-);
-if (env.VITE_SUPABASE_URL.includes(DEV_REF)) throw new Error("artifacts/atlas/.env points at atlas-dev; it should be the live project.");
+const readEnv = (file) =>
+  Object.fromEntries(
+    readFileSync(path.join(root, file), "utf8")
+      .split("\n")
+      .filter((l) => l.includes("=") && !l.trim().startsWith("#"))
+      .map((l) => [l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]),
+  );
+const readSpots = async (from) => {
+  const key = from.VITE_SUPABASE_PUBLISHABLE_KEY;
+  const res = await fetch(`${from.VITE_SUPABASE_URL}/rest/v1/spots?select=*&order=created_at.asc`, {
+    headers: { apikey: key, authorization: `Bearer ${key}` },
+  });
+  if (!res.ok) throw new Error(`Couldn't read the spots at ${from.VITE_SUPABASE_URL}: ${res.status}`);
+  return res.json();
+};
 
-const key = env.VITE_SUPABASE_PUBLISHABLE_KEY;
-const res = await fetch(`${env.VITE_SUPABASE_URL}/rest/v1/spots?select=*&order=created_at.asc`, {
-  headers: { apikey: key, authorization: `Bearer ${key}` },
-});
-if (!res.ok) throw new Error(`Couldn't read the live spots: ${res.status}`);
-const spots = await res.json();
+const env = readEnv("artifacts/atlas/.env");
+if (env.VITE_SUPABASE_URL.includes(DEV_REF)) throw new Error("artifacts/atlas/.env points at atlas-dev; it should be the live project.");
+const spots = await readSpots(env);
 if (!Array.isArray(spots) || spots.length === 0) throw new Error("The live site returned no spots; leaving atlas-dev as it is.");
 
 const text = (v) => (v == null ? "null" : `'${String(v).replaceAll("'", "''")}'`);
@@ -77,10 +82,31 @@ commit;
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
 cpSync(path.join(root, "supabase"), path.join(work, "supabase"), { recursive: true, filter: (src) => !src.includes(`${path.sep}.temp`) });
-writeFileSync(path.join(work, "supabase/seed.sql"), seed);
+
+// `db push --include-seed` runs each seed file once, by name. When a file it has seen changes, it only
+// records the new hash, so under one fixed name every refresh after the first passed without copying
+// anything. A new name each run is a file it hasn't seen.
+const seedFile = `live-spots-${Date.now()}.sql`;
+writeFileSync(path.join(work, "supabase", seedFile), seed);
+const configFile = path.join(work, "supabase/config.toml");
+const config = readFileSync(configFile, "utf8");
+const pointed = config.replace('sql_paths = ["./seed.sql"]', `sql_paths = ["./${seedFile}"]`);
+if (pointed === config) throw new Error("supabase/config.toml no longer lists ./seed.sql under [db.seed], so the live spots would not load.");
+writeFileSync(configFile, pointed);
 
 const run = (args) => execFileSync("npx", [...SUPABASE, ...args], { cwd: work, stdio: "inherit" });
 run(["link", "--project-ref", DEV_REF]);
 run(["db", "push", `--remote=${DEV_REF}`, "--include-seed", "--yes"]);
 rmSync(work, { recursive: true, force: true });
-console.log(`atlas-dev now holds the ${spots.length} live spots.`);
+
+// Read atlas-dev back as the app does, so a copy that didn't happen fails here.
+const dev = readEnv("artifacts/atlas/.env.atlasdev");
+if (!dev.VITE_SUPABASE_URL.includes(DEV_REF)) throw new Error("artifacts/atlas/.env.atlasdev doesn't point at atlas-dev.");
+const copied = await readSpots(dev);
+const same = ["name", "address", "description", "website", "created_at"];
+const byId = new Map(copied.map((s) => [s.id, s]));
+const wrong = spots.filter((s) => !byId.has(s.id) || same.some((c) => byId.get(s.id)[c] !== s[c]));
+if (copied.length !== spots.length || wrong.length > 0) {
+  throw new Error(`atlas-dev doesn't match the live site: ${copied.length} spots against ${spots.length} live, ${wrong.length} missing or different (${wrong.map((s) => s.name).join(", ")}).`);
+}
+console.log(`atlas-dev holds the ${copied.length} live spots, read back and compared.`);
