@@ -82,14 +82,21 @@ commit;
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
 cpSync(path.join(root, "supabase"), path.join(work, "supabase"), { recursive: true, filter: (src) => !src.includes(`${path.sep}.temp`) });
-writeFileSync(path.join(work, "live-spots.sql"), seed);
+
+// `db push --include-seed` runs each seed file once, by name. When a file it has seen changes, it only
+// records the new hash, so under one fixed name every refresh after the first passed without copying
+// anything. A new name each run is a file it hasn't seen.
+const seedFile = `live-spots-${Date.now()}.sql`;
+writeFileSync(path.join(work, "supabase", seedFile), seed);
+const configFile = path.join(work, "supabase/config.toml");
+const config = readFileSync(configFile, "utf8");
+const pointed = config.replace('sql_paths = ["./seed.sql"]', `sql_paths = ["./${seedFile}"]`);
+if (pointed === config) throw new Error("supabase/config.toml no longer lists ./seed.sql under [db.seed], so the live spots would not load.");
+writeFileSync(configFile, pointed);
 
 const run = (args) => execFileSync("npx", [...SUPABASE, ...args], { cwd: work, stdio: "inherit" });
 run(["link", "--project-ref", DEV_REF]);
-run(["db", "push", `--remote=${DEV_REF}`, "--yes"]);
-// Not `db push --include-seed`: that runs a seed file once, and when the file changes it only records
-// the new hash, so every refresh after the first passed without copying anything.
-run(["db", "query", `--remote=${DEV_REF}`, "--file", path.join(work, "live-spots.sql"), "--yes"]);
+run(["db", "push", `--remote=${DEV_REF}`, "--include-seed", "--yes"]);
 rmSync(work, { recursive: true, force: true });
 
 // Read atlas-dev back as the app does, so a copy that didn't happen fails here.
